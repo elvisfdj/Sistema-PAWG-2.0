@@ -1065,6 +1065,9 @@ function Taxas({ valorUfica, setValorUfica }) {
     // ============================================
     // 📑 modo 'novos' = só quem ainda não entrou em nenhum relatório anterior (evita
     // duplicar quinzena a quinzena); modo 'todos' = gera com todo mundo, como antes.
+    // 🚫 Contribuintes SEM Auditor preenchido NUNCA entram no relatório (nem em modo
+    // 'todos') e NUNCA são marcados como relatorioGeradoEm — ficam pendentes até
+    // alguém atribuir um auditor a eles.
     const gerarRelatorioAuditores = async (modo = 'todos') => {
         try {
             if (typeof window.jspdf === 'undefined') {
@@ -1080,28 +1083,37 @@ function Taxas({ valorUfica, setValorUfica }) {
                 return;
             }
 
-            const listaRelatorio = modo === 'novos' ? list.filter(l => !l.relatorioGeradoEm) : list;
-            if (modo === 'novos' && listaRelatorio.length === 0) {
-                alert('✅ Todos os contribuintes já foram incluídos em um relatório anterior.\n\nSe quiser gerar de novo com todo mundo, escolha a opção "Todos".');
+            // 🚫 Filtra fora quem não tem Auditor preenchido — esses nunca entram
+            // no relatório nem são marcados como relatorioGeradoEm.
+            const temAuditor = (l) => l.auditor && String(l.auditor).trim();
+            const listaComAuditor = list.filter(temAuditor);
+            const semAuditorCount = list.length - listaComAuditor.length;
+
+            const listaRelatorio = modo === 'novos' ? listaComAuditor.filter(l => !l.relatorioGeradoEm) : listaComAuditor;
+
+            if (listaRelatorio.length === 0) {
+                const msgBase = modo === 'novos'
+                    ? '✅ Todos os contribuintes com Auditor atribuído já foram incluídos em um relatório anterior.\n\nSe quiser gerar de novo com todo mundo, escolha a opção "Todos".'
+                    : '⚠️ Não há contribuintes com Auditor atribuído nesta competência.';
+                const msgSemAuditor = semAuditorCount > 0
+                    ? `\n\nℹ️ ${semAuditorCount} contribuinte(s) sem Auditor preenchido foram ignorados e não entram no relatório.`
+                    : '';
+                alert(msgBase + msgSemAuditor);
                 return;
             }
 
             const { jsPDF } = window.jspdf;
             const JSZip = window.JSZip;
 
-            // Agrupar por auditor (vazio/null vira "SEM AUDITOR ATRIBUÍDO")
+            // Agrupar por auditor
             const agrupado = {};
             listaRelatorio.forEach(l => {
-                const aud = (l.auditor && String(l.auditor).trim()) || 'SEM AUDITOR ATRIBUÍDO';
+                const aud = String(l.auditor).trim();
                 if (!agrupado[aud]) agrupado[aud] = [];
                 agrupado[aud].push(l);
             });
 
-            const nomesAuditores = Object.keys(agrupado).sort((a, b) => {
-                if (a === 'SEM AUDITOR ATRIBUÍDO') return 1;
-                if (b === 'SEM AUDITOR ATRIBUÍDO') return -1;
-                return a.localeCompare(b, 'pt-BR');
-            });
+            const nomesAuditores = Object.keys(agrupado).sort((a, b) => a.localeCompare(b, 'pt-BR'));
 
             const competencia = `${MESES[mes]}/${ano}`;
             const hoje = new Date();
@@ -1281,6 +1293,7 @@ function Taxas({ valorUfica, setValorUfica }) {
 
             // 🏷️ Marca quem entrou neste relatório, pra não repetir na próxima quinzena.
             // Não mexe em Auditor/OS — é um campo à parte, só de controle do relatório.
+            // (Quem está sem Auditor nunca chega aqui, pois já foi filtrado acima.)
             const agora = Date.now();
             await Promise.all(listaRelatorio.map(item =>
                 db.ref(`contribuintes/${ano}/${mesDoItem(item)}/${item.id}`).update({ relatorioGeradoEm: agora })
@@ -1290,7 +1303,10 @@ function Taxas({ valorUfica, setValorUfica }) {
             ));
 
             setProcessoAviso('');
-            alert(`✅ ZIP gerado com ${nomesAuditores.length} relatório(s) de auditor + Resumo Geral (${listaRelatorio.length} contribuinte(s)).\n\nArquivo: Relatorios_Auditores_${MESES[mes]}_${ano}.zip\n\n${modo === 'novos' ? 'Esses contribuintes foram marcados como já relatados — na próxima geração só entram os novos.' : ''}`);
+            const avisoSemAuditor = semAuditorCount > 0
+                ? `\n\n⚠️ ${semAuditorCount} contribuinte(s) sem Auditor preenchido foram ignorados (não entraram no relatório nem foram marcados como relatados).`
+                : '';
+            alert(`✅ ZIP gerado com ${nomesAuditores.length} relatório(s) de auditor + Resumo Geral (${listaRelatorio.length} contribuinte(s)).\n\nArquivo: Relatorios_Auditores_${MESES[mes]}_${ano}.zip\n\n${modo === 'novos' ? 'Esses contribuintes foram marcados como já relatados — na próxima geração só entram os novos.' : ''}${avisoSemAuditor}`);
         } catch (err) {
             setProcessoAviso('');
             console.error('Erro ao gerar relatório PDF:', err);
@@ -2573,16 +2589,21 @@ function Taxas({ valorUfica, setValorUfica }) {
                                 <input type="radio" name="modoRelatorio" className="mt-1" checked={modoRelatorio === 'novos'} onChange={() => setModoRelatorio('novos')} />
                                 <span>
                                     <span className="font-semibold block">🆕 Somente novos (recomendado)</span>
-                                    <span className="text-xs text-gray-500">{list.filter(l => !l.relatorioGeradoEm).length} contribuinte(s) ainda não incluído(s) em nenhum relatório anterior.</span>
+                                    <span className="text-xs text-gray-500">{list.filter(l => l.auditor && String(l.auditor).trim() && !l.relatorioGeradoEm).length} contribuinte(s) com Auditor atribuído ainda não incluído(s) em nenhum relatório anterior.</span>
                                 </span>
                             </label>
                             <label className="flex items-start gap-2 p-3 border rounded-lg cursor-pointer hover:bg-gray-50">
                                 <input type="radio" name="modoRelatorio" className="mt-1" checked={modoRelatorio === 'todos'} onChange={() => setModoRelatorio('todos')} />
                                 <span>
                                     <span className="font-semibold block">📋 Todos</span>
-                                    <span className="text-xs text-gray-500">{list.length} contribuinte(s) da competência, incluindo quem já saiu em relatório anterior.</span>
+                                    <span className="text-xs text-gray-500">{list.filter(l => l.auditor && String(l.auditor).trim()).length} contribuinte(s) com Auditor atribuído nesta competência, incluindo quem já saiu em relatório anterior.</span>
                                 </span>
                             </label>
+                            {list.filter(l => !(l.auditor && String(l.auditor).trim())).length > 0 && (
+                                <p className="text-xs text-orange-600 bg-orange-50 border border-orange-200 rounded px-3 py-2">
+                                    ⚠️ {list.filter(l => !(l.auditor && String(l.auditor).trim())).length} contribuinte(s) sem Auditor preenchido não entram no relatório em nenhum dos modos acima.
+                                </p>
+                            )}
                         </div>
                         <div className="flex gap-2">
                             <button
