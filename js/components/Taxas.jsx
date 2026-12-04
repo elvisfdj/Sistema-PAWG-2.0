@@ -1,39 +1,54 @@
 // ═══════════════════════════════════════════════════════════════
-// 📡 CNPJá API v2 — substitui open.cnpja.com
-// A chave de API NÃO fica aqui: ela fica no proxy (Cloudflare Worker).
+// 📡 BrasilAPI — CNPJ (https://brasilapi.com.br/docs#tag/CNPJ)
+// Endpoint público, sem chave de API.
+// GET https://brasilapi.com.br/api/cnpj/v1/{cnpj}
 // ═══════════════════════════════════════════════════════════════
-const CNPJA_V2_PROXY_URL = 'https://SEU-WORKER.workers.dev'; // ← trocar pela URL do seu Worker
-const CNPJA_V2_INTERVALO_MS = 1000;   // intervalo mínimo entre consultas
-const CNPJA_V2_TENTATIVAS = 4;        // tentativas em 429/5xx
-let _cnpjaV2Fila = Promise.resolve();
-let _cnpjaV2Ultima = 0;
+const BRASILAPI_CNPJ_URL = 'https://brasilapi.com.br/api/cnpj/v1';
+const BRASILAPI_INTERVALO_MS = 1200;  // intervalo mínimo entre consultas (respeitar a API pública)
+const BRASILAPI_TENTATIVAS = 4;       // tentativas em 429/5xx/503
+let _brasilApiFila = Promise.resolve();
+let _brasilApiUltima = 0;
 
-const _cnpjaV2Aguardar = (ms) => new Promise(r => setTimeout(r, ms));
+const _brasilApiAguardar = (ms) => new Promise(r => setTimeout(r, ms));
 
 // Mesmo contrato da função antiga: retorna { ok, status, data }
-function consultarCnpjaV2(cnpj) {
-    const execucao = _cnpjaV2Fila.then(() => _consultarCnpjaV2Interno(cnpj));
-    _cnpjaV2Fila = execucao.catch(() => {}); // fila serializada, um erro não trava as próximas
+function consultarBrasilApiCnpj(cnpj) {
+    const execucao = _brasilApiFila.then(() => _consultarBrasilApiCnpjInterno(cnpj));
+    _brasilApiFila = execucao.catch(() => {}); // fila serializada, um erro não trava as próximas
     return execucao;
 }
 
-async function _consultarCnpjaV2Interno(cnpj) {
-    if (!CNPJA_V2_PROXY_URL || CNPJA_V2_PROXY_URL.includes('SEU-WORKER')) {
-        throw new Error('CNPJA_V2_PROXY_URL não configurada');
-    }
+async function _consultarBrasilApiCnpjInterno(cnpj) {
     let ultimo = { ok: false, status: 0, data: null };
-    for (let t = 0; t < CNPJA_V2_TENTATIVAS; t++) {
-        const espera = CNPJA_V2_INTERVALO_MS - (Date.now() - _cnpjaV2Ultima);
-        if (espera > 0) await _cnpjaV2Aguardar(espera);
-        _cnpjaV2Ultima = Date.now();
+    const cnpjLimpo = String(cnpj || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase();
 
-        const resp = await fetch(`${CNPJA_V2_PROXY_URL.replace(/\/+$/, '')}/${encodeURIComponent(cnpj)}`);
+    for (let t = 0; t < BRASILAPI_TENTATIVAS; t++) {
+        const espera = BRASILAPI_INTERVALO_MS - (Date.now() - _brasilApiUltima);
+        if (espera > 0) await _brasilApiAguardar(espera);
+        _brasilApiUltima = Date.now();
+
+        let resp;
+        try {
+            resp = await fetch(`${BRASILAPI_CNPJ_URL}/${encodeURIComponent(cnpjLimpo)}`);
+        } catch (e) {
+            ultimo = { ok: false, status: 0, data: null, error: e.message };
+            if (t < BRASILAPI_TENTATIVAS - 1) {
+                await _brasilApiAguardar(2000 * Math.pow(2, t));
+                continue;
+            }
+            return ultimo;
+        }
+
         let data = null;
         try { data = await resp.json(); } catch (e) { /* corpo vazio ou inválido */ }
-        ultimo = { ok: resp.ok, status: resp.status, data }; // 206 (sucesso parcial) conta como ok
+        ultimo = { ok: resp.ok, status: resp.status, data };
 
-        if ([429, 500, 502, 503, 504].includes(resp.status) && t < CNPJA_V2_TENTATIVAS - 1) {
-            await _cnpjaV2Aguardar(2000 * Math.pow(2, t)); // 2s, 4s, 8s
+        // 404 = CNPJ não existe — não adianta retry
+        if (resp.status === 404) return ultimo;
+
+        // 429 / 5xx / 503 → retry com backoff
+        if ([429, 500, 502, 503, 504].includes(resp.status) && t < BRASILAPI_TENTATIVAS - 1) {
+            await _brasilApiAguardar(2000 * Math.pow(2, t)); // 2s, 4s, 8s
             continue;
         }
         return ultimo;
@@ -41,72 +56,137 @@ async function _consultarCnpjaV2Interno(cnpj) {
     return ultimo;
 }
 
-// Converte a resposta da v2 para o formato antigo (Open) que o restante do código já lê.
-function normalizarRespostaCnpjaV2(v2) {
-    if (!v2 || typeof v2 !== 'object' || !v2.taxId) return null;
+/**
+ * Converte a resposta da BrasilAPI para o formato interno que o restante
+ * do código já lê (o mesmo formato que a normalização do CNPJá produzia).
+ *
+ * Campos usados pelo app:
+ *  - company.size.acronym / .text  → porte (ME / EPP / DEMAIS)
+ *  - company.simei.optant          → MEI
+ *  - company.simples.optant        → Simples Nacional
+ *  - status.text                   → situação cadastral
+ *  - mainActivity / sideActivities → CNAEs (VISA)
+ *  - address                       → endereço (só salvo se precisa VISA)
+ */
+function normalizarRespostaBrasilApi(api) {
+    if (!api || typeof api !== 'object' || !api.cnpj) return null;
 
-    const PORTES = {
-        MICRO: { id: 1, acronym: 'ME', text: 'Microempresa' },
-        SMALL: { id: 3, acronym: 'EPP', text: 'Empresa de Pequeno Porte' },
-        OTHER: { id: 5, acronym: 'DEMAIS', text: 'Demais' }
-    };
-    const REGIMES_SIMPLES = ['SIMPLES_NACIONAL', 'SIMPLES_NACIONAL_HYBRID', 'SIMPLES_NACIONAL_SIMEI'];
+    // ── Porte ──────────────────────────────────────────────
+    // BrasilAPI retorna "porte" como string: "MICRO EMPRESA", "EMPRESA DE PEQUENO PORTE", "DEMAIS"
+    // ou às vezes já abreviado. codigo_porte: 1=ME, 3=EPP, 5=DEMAIS (varia).
+    const porteRaw = String(api.porte || api.descricao_porte || '').toUpperCase().trim();
+    let porte = null;
+    if (porteRaw === 'ME' || porteRaw.includes('MICRO')) {
+        porte = { id: 1, acronym: 'ME', text: 'Microempresa' };
+    } else if (porteRaw === 'EPP' || porteRaw.includes('PEQUENO')) {
+        porte = { id: 3, acronym: 'EPP', text: 'Empresa de Pequeno Porte' };
+    } else if (porteRaw === 'DEMAIS' || porteRaw.includes('DEMAIS') || porteRaw.includes('GRANDE') || porteRaw) {
+        // Qualquer outro valor conhecido ou não-vazio vira DEMAIS
+        porte = { id: 5, acronym: 'DEMAIS', text: api.porte || 'Demais' };
+    }
 
-    const porteBase = PORTES[v2.company?.size?.code];
-    const porte = porteBase ? { ...porteBase, text: v2.company?.size?.label || porteBase.text } : null;
+    // ── Regime tributário (Simples / MEI) ──────────────────
+    // opcao_pelo_mei / opcao_pelo_simples podem ser true, false ou null
+    const meiOptante = api.opcao_pelo_mei === true;
+    const simplesOptante = api.opcao_pelo_simples === true;
+    // Consideramos "tem informação de regime" quando o campo veio boolean (não null/undefined)
+    const temInfoMei = typeof api.opcao_pelo_mei === 'boolean';
+    const temInfoSimples = typeof api.opcao_pelo_simples === 'boolean';
+    const temRegime = temInfoMei || temInfoSimples;
 
-    const regime = v2.company?.taxRegime?.type?.code;
-    const temRegime = typeof regime === 'string';
-
-    // CNAE: no formato antigo era número; na v2 é texto com zeros à esquerda
+    // ── CNAE ───────────────────────────────────────────────
     const cnaeId = (c) => {
         const n = Number(c);
         return Number.isFinite(n) ? n : c;
     };
 
+    const mainActivity = api.cnae_fiscal
+        ? {
+            id: cnaeId(api.cnae_fiscal),
+            text: api.cnae_fiscal_descricao || ''
+        }
+        : null;
+
+    const sideActivities = (api.cnaes_secundarios || [])
+        .filter(a => a && (a.codigo || a.code))
+        .map(a => ({
+            id: cnaeId(a.codigo || a.code),
+            text: a.descricao || a.text || ''
+        }));
+
+    // ── Situação cadastral ─────────────────────────────────
+    // Preferir a descrição textual ("ATIVA", "BAIXADA"...) e capitalizar só a 1ª letra
+    let situacaoText = api.descricao_situacao_cadastral || '';
+    if (situacaoText) {
+        situacaoText = situacaoText.charAt(0).toUpperCase() + situacaoText.slice(1).toLowerCase();
+        // Mantém os nomes que o CSS do app já trata: Ativa, Suspensa, Inapta, Baixada, Nula
+        if (situacaoText === 'Ativa') situacaoText = 'Ativa';
+        else if (situacaoText === 'Baixada') situacaoText = 'Baixada';
+        else if (situacaoText === 'Inapta') situacaoText = 'Inapta';
+        else if (situacaoText === 'Suspensa') situacaoText = 'Suspensa';
+        else if (situacaoText === 'Nula') situacaoText = 'Nula';
+    }
+
+    // ── Endereço ───────────────────────────────────────────
+    const temEndereco = api.logradouro || api.municipio || api.cep;
+    const address = temEndereco ? {
+        street: [api.descricao_tipo_de_logradouro, api.logradouro].filter(Boolean).join(' ').trim() || api.logradouro || '',
+        number: api.numero || '',
+        details: api.complemento || '',
+        district: api.bairro || '',
+        city: api.municipio || '',
+        state: api.uf || '',
+        zip: api.cep || ''
+    } : null;
+
     const saida = {
-        taxId: v2.taxId,
-        alias: v2.tradeName || null,
-        updated: v2.updatedAt || null,
-        founded: v2.incorporationDate || null,
-        status: { text: v2.status?.label || '' },
+        taxId: api.cnpj,
+        alias: api.nome_fantasia || null,
+        updated: null,
+        founded: api.data_inicio_atividade || null,
+        status: { text: situacaoText },
         company: {
-            id: v2.company?.id || null,
-            name: v2.company?.legalName || null,
-            equity: v2.company?.shareCapital ?? null,
+            id: null,
+            name: api.razao_social || null,
+            equity: api.capital_social ?? null,
             size: porte,
             simples: temRegime ? {
-                optant: REGIMES_SIMPLES.includes(regime),
-                since: v2.company.taxRegime.simplesNacionalStartDate || null
+                optant: simplesOptante,
+                since: api.data_opcao_pelo_simples || null
             } : undefined,
             simei: temRegime ? {
-                optant: regime === 'SIMPLES_NACIONAL_SIMEI',
-                since: v2.company.taxRegime.simeiStartDate || null
+                optant: meiOptante,
+                since: api.data_opcao_pelo_mei || null
             } : undefined
         },
-        mainActivity: v2.primaryActivity?.code
-            ? { id: cnaeId(v2.primaryActivity.code), text: v2.primaryActivity.label || '' }
-            : null,
-        sideActivities: (v2.secondaryActivities || [])
-            .filter(a => a && a.code)
-            .map(a => ({ id: cnaeId(a.code), text: a.label || '' })),
-        address: v2.address ? {
-            street: v2.address.street || '',
-            number: v2.address.number || '',
-            details: v2.address.details || '',
-            district: v2.address.district || '',
-            city: v2.address.city || '',
-            state: v2.address.state || '',
-            zip: v2.address.postalCode || ''
-        } : null,
-        // sem porte E sem regime tributário → dados críticos faltando (marca como INCERTO)
+        mainActivity,
+        sideActivities,
+        address,
+        // sem porte E sem qualquer info de regime → dados críticos faltando
         _dadosCriticosFaltando: !porte && !temRegime,
-        _fonte: 'cnpja-v2'
+        _fonte: 'brasilapi'
     };
 
     // Firebase RTDB rejeita valores undefined: remove-os antes de devolver
     return JSON.parse(JSON.stringify(saida));
 }
+
+
+
+// Helpers de classificação a partir do formato normalizado (BrasilAPI / legado).
+// Só declara se ainda não existirem no escopo (podem vir de outro módulo).
+if (typeof isMEI !== 'function') {
+    // eslint-disable-next-line no-var
+    var isMEI = (data) => data?.company?.simei?.optant === true;
+}
+if (typeof isSimples !== 'function') {
+    // eslint-disable-next-line no-var
+    var isSimples = (data) => data?.company?.simples?.optant === true;
+}
+
+// Aliases de compatibilidade (caso algum trecho ainda chame o nome antigo)
+const consultarCnpjaV2 = consultarBrasilApiCnpj;
+const normalizarRespostaCnpjaV2 = normalizarRespostaBrasilApi;
 
 function Taxas({ valorUfica, setValorUfica }) {
     const [list, setList] = useState([]);
@@ -609,26 +689,32 @@ function Taxas({ valorUfica, setValorUfica }) {
             let data = null;
             let fonteAPI = '';
 
-            // 📡 ESTRATÉGIA: open.cnpja.com com rate limiter + retry em 429.
+            // 📡 ESTRATÉGIA: BrasilAPI (brasilapi.com.br) com rate limiter + retry em 429/5xx.
             // SEM fallback: se falhar, marca pra revisão manual em vez de classificar com dados parciais.
             // 404 → CNPJ não existe; outros erros → revisão manual.
 
             try {
-                console.log('📡 Tentando open.cnpja.com...');
+                console.log('📡 Consultando BrasilAPI...');
                 const r1 = await consultarCnpjaV2(cnpj);
                 if (r1.ok) {
-                    const norm1 = normalizarRespostaCnpjaV2(r1.data);
-                    const tem1 = norm1?.company?.simei?.optant !== undefined ||
-                                 norm1?.company?.simples?.optant !== undefined;
-                    if (norm1 && tem1) {
+                    const norm1 = normalizarRespostaBrasilApi(r1.data);
+                    // Aceita se normalizou com dados mínimos (CNPJ + algum dado cadastral).
+                    // opcao_pelo_mei/simples frequentemente vêm null na BrasilAPI — não bloqueiam.
+                    const temMinimo = norm1 && (
+                        norm1.company?.name ||
+                        norm1.company?.size ||
+                        norm1.status?.text ||
+                        norm1.mainActivity
+                    );
+                    if (temMinimo) {
                         data = norm1;
-                        fonteAPI = 'open.cnpja';
-                        console.log('✅ Dados recebidos de open.cnpja.com');
+                        fonteAPI = 'brasilapi';
+                        console.log('✅ Dados recebidos da BrasilAPI');
                     } else {
-                        console.warn('⚠️ open.cnpja respondeu mas sem info de Simples/MEI. Tentando fallback...');
+                        console.warn('⚠️ BrasilAPI respondeu mas sem dados cadastrais úteis.');
                     }
                 } else if (r1.status === 404) {
-                    console.warn(`⚠️ CNPJ ${cnpj} não encontrado em open.cnpja (404).`);
+                    console.warn(`⚠️ CNPJ ${cnpj} não encontrado na BrasilAPI (404).`);
                     setProcessoAviso('⚠️ CNPJ não encontrado - Pulando...');
                     setTimeout(() => setProcessoAviso(''), 3000);
 
@@ -649,17 +735,17 @@ function Taxas({ valorUfica, setValorUfica }) {
 
                     return { success: false, error: 'CNPJ não encontrado (404)' };
                 } else if (r1.status === 429) {
-                    console.warn(`⚠️ open.cnpja persistentemente em 429 após retries.`);
+                    console.warn(`⚠️ BrasilAPI persistentemente em 429 após retries.`);
                 } else {
-                    console.warn(`⚠️ open.cnpja HTTP ${r1.status}.`);
+                    console.warn(`⚠️ BrasilAPI HTTP ${r1.status}.`);
                 }
             } catch (e) {
-                console.warn('⚠️ Erro de rede em open.cnpja:', e.message);
+                console.warn('⚠️ Erro de rede na BrasilAPI:', e.message);
             }
 
-            // Sem fallback: se a open.cnpja falhou, marca pra revisão manual
+            // Sem fallback: se a BrasilAPI falhou, marca pra revisão manual
             if (!data) {
-                console.warn(`🚨 CNPJ ${cnpj}: consulta falhou na open.cnpja, sem dados disponíveis.`);
+                console.warn(`🚨 CNPJ ${cnpj}: consulta falhou na BrasilAPI, sem dados disponíveis.`);
                 setProcessoAviso('⚠️ Consulta falhou - revisar manualmente');
                 setTimeout(() => setProcessoAviso(''), 3000);
 
@@ -678,7 +764,7 @@ function Taxas({ valorUfica, setValorUfica }) {
                     console.warn('⚠️ Não foi possível persistir consultaIncerta:', e.message);
                 }
 
-                return { success: false, error: 'Consulta open.cnpja falhou' };
+                return { success: false, error: 'Consulta BrasilAPI falhou' };
             }
 
             // Processar dados (mesma lógica)
@@ -1689,18 +1775,22 @@ function Taxas({ valorUfica, setValorUfica }) {
                 console.log(`🔄 [${i + 1}/${listaParaReprocessar.length}] Reprocessando: ${c.razaoSocial} (${cnpj})`);
 
                 try {
-                    // 📡 ESTRATÉGIA MULTI-API: open.cnpja (com rate limiter + retry 429) → brasilapi fallback
+                    // 📡 ESTRATÉGIA: BrasilAPI (com rate limiter + retry 429/5xx)
                     let data = null;
 
                     try {
                         const r1 = await consultarCnpjaV2(cnpj);
                         if (r1.ok) {
-                            const norm = normalizarRespostaCnpjaV2(r1.data);
-                            const tem = norm?.company?.simei?.optant !== undefined ||
-                                        norm?.company?.simples?.optant !== undefined;
-                            if (norm && tem) {
+                            const norm = normalizarRespostaBrasilApi(r1.data);
+                            const temMinimo = norm && (
+                                norm.company?.name ||
+                                norm.company?.size ||
+                                norm.status?.text ||
+                                norm.mainActivity
+                            );
+                            if (temMinimo) {
                                 data = norm;
-                                console.log('✅ Dados de open.cnpja.com');
+                                console.log('✅ Dados da BrasilAPI');
                             }
                         } else if (r1.status === 404) {
                             console.warn(`⚠️ CNPJ ${cnpj} não encontrado (404).`);
@@ -1718,15 +1808,15 @@ function Taxas({ valorUfica, setValorUfica }) {
                             erros++;
                             continue;
                         } else if (r1.status === 429) {
-                            console.warn(`⚠️ open.cnpja persistentemente em 429 após retries.`);
+                            console.warn(`⚠️ BrasilAPI persistentemente em 429 após retries.`);
                         }
                     } catch (e) {
-                        console.warn('⚠️ open.cnpja falhou no reproc:', e.message);
+                        console.warn('⚠️ BrasilAPI falhou no reproc:', e.message);
                     }
 
-                    // Sem fallback: se a open.cnpja falhou, pula este CNPJ
+                    // Sem fallback: se a BrasilAPI falhou, pula este CNPJ
                     if (!data) {
-                        console.warn(`🚨 CNPJ ${cnpj}: open.cnpja falhou. Pulando...`);
+                        console.warn(`🚨 CNPJ ${cnpj}: BrasilAPI falhou. Pulando...`);
                         setProcessoAviso('⚠️ Consulta falhou - revisar manualmente');
                         setTimeout(() => setProcessoAviso(''), 2000);
                         // 🎯 PERSISTIR para exibir 🚨
