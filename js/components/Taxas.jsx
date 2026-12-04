@@ -1,54 +1,82 @@
 // ═══════════════════════════════════════════════════════════════
-// 📡 BrasilAPI — CNPJ (https://brasilapi.com.br/docs#tag/CNPJ)
-// Endpoint público, sem chave de API.
-// GET https://brasilapi.com.br/api/cnpj/v1/{cnpj}
+// 📡 Consulta CNPJ
+// 1) BrasilAPI      — base pública mensal (rápida, sem chave)
+// 2) Minha Receita  — mesma base (fallback)
+// 3) publica.cnpj.ws — dados mais frescos + Simples/MEI (só em 404; limite 3/min)
+//    https://brasilapi.com.br/docs#tag/CNPJ
 // ═══════════════════════════════════════════════════════════════
 const BRASILAPI_CNPJ_URL = 'https://brasilapi.com.br/api/cnpj/v1';
-const BRASILAPI_INTERVALO_MS = 1200;  // intervalo mínimo entre consultas (respeitar a API pública)
-const BRASILAPI_TENTATIVAS = 4;       // tentativas em 429/5xx/503
-let _brasilApiFila = Promise.resolve();
-let _brasilApiUltima = 0;
+const MINHARECEITA_CNPJ_URL = 'https://minhareceita.org';
+const CNPJWS_PUBLICA_URL = 'https://publica.cnpj.ws/cnpj';
+const CNPJ_API_INTERVALO_MS = 4000;   // intervalo entre consultas BrasilAPI/MinhaReceita
+const CNPJWS_INTERVALO_MS = 21000;    // publica.cnpj.ws: máx. 3/min → ~20s de folga
+const CNPJ_API_TENTATIVAS = 4;
+let _cnpjApiFila = Promise.resolve();
+let _cnpjApiUltima = 0;
+let _cnpjWsUltima = 0;
 
-const _brasilApiAguardar = (ms) => new Promise(r => setTimeout(r, ms));
+const _cnpjApiAguardar = (ms) => new Promise(r => setTimeout(r, ms));
 
-// Mesmo contrato da função antiga: retorna { ok, status, data }
-function consultarBrasilApiCnpj(cnpj) {
-    const execucao = _brasilApiFila.then(() => _consultarBrasilApiCnpjInterno(cnpj));
-    _brasilApiFila = execucao.catch(() => {}); // fila serializada, um erro não trava as próximas
+/** Só alfanuméricos, maiúsculo; completa zeros à esquerda se numérico < 14. */
+function normalizarCnpjParaConsulta(cnpj) {
+    let s = String(cnpj || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+    if (/^\d+$/.test(s) && s.length > 0 && s.length < 14) s = s.padStart(14, '0');
+    return s;
+}
+
+function cnpjPareceValido(cnpj) {
+    return /^[0-9A-Z]{12}[0-9]{2}$/.test(cnpj);
+}
+
+function consultarCnpjApi(cnpj) {
+    const execucao = _cnpjApiFila.then(() => _consultarCnpjApiInterno(cnpj));
+    _cnpjApiFila = execucao.catch(() => {});
     return execucao;
 }
 
-async function _consultarBrasilApiCnpjInterno(cnpj) {
+async function _fetchJson(url, { intervaloMs, tentativas, label }) {
     let ultimo = { ok: false, status: 0, data: null };
-    const cnpjLimpo = String(cnpj || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase();
-
-    for (let t = 0; t < BRASILAPI_TENTATIVAS; t++) {
-        const espera = BRASILAPI_INTERVALO_MS - (Date.now() - _brasilApiUltima);
-        if (espera > 0) await _brasilApiAguardar(espera);
-        _brasilApiUltima = Date.now();
+    for (let t = 0; t < tentativas; t++) {
+        const ultima = label === 'cnpjws' ? _cnpjWsUltima : _cnpjApiUltima;
+        const espera = intervaloMs - (Date.now() - ultima);
+        if (espera > 0) await _cnpjApiAguardar(espera);
+        if (label === 'cnpjws') _cnpjWsUltima = Date.now();
+        else _cnpjApiUltima = Date.now();
 
         let resp;
         try {
-            resp = await fetch(`${BRASILAPI_CNPJ_URL}/${encodeURIComponent(cnpjLimpo)}`);
+            resp = await fetch(url);
         } catch (e) {
             ultimo = { ok: false, status: 0, data: null, error: e.message };
-            if (t < BRASILAPI_TENTATIVAS - 1) {
-                await _brasilApiAguardar(2000 * Math.pow(2, t));
+            if (t < tentativas - 1) {
+                const delayRetry = 4000 * Math.pow(2, t);
+                console.warn(`⏳ Erro de rede (${label}) — ${delayRetry / 1000}s (tentativa ${t + 1}/${tentativas})`);
+                await _cnpjApiAguardar(delayRetry);
                 continue;
             }
             return ultimo;
         }
 
         let data = null;
-        try { data = await resp.json(); } catch (e) { /* corpo vazio ou inválido */ }
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        try {
+            if (ct.includes('json')) data = await resp.json();
+            else data = { _raw: (await resp.text()).slice(0, 200) };
+        } catch (e) { /* ignore */ }
+
         ultimo = { ok: resp.ok, status: resp.status, data };
 
-        // 404 = CNPJ não existe — não adianta retry
-        if (resp.status === 404) return ultimo;
+        // 404/400: não insiste nesta fonte
+        if (resp.status === 404 || resp.status === 400) return ultimo;
 
-        // 429 / 5xx / 503 → retry com backoff
-        if ([429, 500, 502, 503, 504].includes(resp.status) && t < BRASILAPI_TENTATIVAS - 1) {
-            await _brasilApiAguardar(2000 * Math.pow(2, t)); // 2s, 4s, 8s
+        // publica.cnpj.ws devolve 429 com body JSON { status: 429 }
+        const rateLimited = resp.status === 429 || data?.status === 429;
+        if ((rateLimited || [500, 502, 503, 504].includes(resp.status)) && t < tentativas - 1) {
+            const delayRetry = rateLimited
+                ? (label === 'cnpjws' ? CNPJWS_INTERVALO_MS : 15000)
+                : 5000 * Math.pow(2, t);
+            console.warn(`⏳ HTTP ${resp.status} (${label}) — aguardando ${delayRetry / 1000}s`);
+            await _cnpjApiAguardar(delayRetry);
             continue;
         }
         return ultimo;
@@ -56,78 +84,100 @@ async function _consultarBrasilApiCnpjInterno(cnpj) {
     return ultimo;
 }
 
-/**
- * Converte a resposta da BrasilAPI para o formato interno que o restante
- * do código já lê (o mesmo formato que a normalização do CNPJá produzia).
- *
- * Campos usados pelo app:
- *  - company.size.acronym / .text  → porte (ME / EPP / DEMAIS)
- *  - company.simei.optant          → MEI
- *  - company.simples.optant        → Simples Nacional
- *  - status.text                   → situação cadastral
- *  - mainActivity / sideActivities → CNAEs (VISA)
- *  - address                       → endereço (só salvo se precisa VISA)
- */
-function normalizarRespostaBrasilApi(api) {
-    if (!api || typeof api !== 'object' || !api.cnpj) return null;
+async function _consultarCnpjApiInterno(cnpj) {
+    const cnpjLimpo = normalizarCnpjParaConsulta(cnpj);
 
-    // ── Porte ──────────────────────────────────────────────
-    // BrasilAPI retorna "porte" como string: "MICRO EMPRESA", "EMPRESA DE PEQUENO PORTE", "DEMAIS"
-    // ou às vezes já abreviado. codigo_porte: 1=ME, 3=EPP, 5=DEMAIS (varia).
+    if (!cnpjPareceValido(cnpjLimpo)) {
+        console.warn(`⚠️ CNPJ inválido: "${cnpj}" → "${cnpjLimpo}" (len=${cnpjLimpo.length})`);
+        return { ok: false, status: 400, data: null, fonte: null, error: 'CNPJ inválido' };
+    }
+
+    // 1) BrasilAPI
+    console.log('📡 BrasilAPI →', `${BRASILAPI_CNPJ_URL}/${cnpjLimpo}`);
+    let r = await _fetchJson(`${BRASILAPI_CNPJ_URL}/${encodeURIComponent(cnpjLimpo)}`, {
+        intervaloMs: CNPJ_API_INTERVALO_MS,
+        tentativas: CNPJ_API_TENTATIVAS,
+        label: 'brasilapi'
+    });
+    if (r.ok && r.data && (r.data.cnpj || r.data.razao_social)) {
+        return { ...r, fonte: 'brasilapi', schema: 'brasilapi' };
+    }
+    const statusBrasil = r.status;
+    console.warn(`⚠️ BrasilAPI HTTP ${statusBrasil}`);
+
+    // 2) Minha Receita (mesma base mensal — só tenta se não foi 404)
+    if (statusBrasil !== 404) {
+        console.log('📡 Minha Receita →', `${MINHARECEITA_CNPJ_URL}/${cnpjLimpo}`);
+        r = await _fetchJson(`${MINHARECEITA_CNPJ_URL}/${encodeURIComponent(cnpjLimpo)}`, {
+            intervaloMs: CNPJ_API_INTERVALO_MS,
+            tentativas: CNPJ_API_TENTATIVAS,
+            label: 'minhareceita'
+        });
+        if (r.ok && r.data && (r.data.cnpj || r.data.razao_social)) {
+            return { ...r, fonte: 'minhareceita', schema: 'brasilapi' };
+        }
+        console.warn(`⚠️ Minha Receita HTTP ${r.status}`);
+    }
+
+    // 3) publica.cnpj.ws — dados mais atualizados (empresas recém-abertas). Limite 3/min.
+    console.log('📡 publica.cnpj.ws →', `${CNPJWS_PUBLICA_URL}/${cnpjLimpo}`);
+    r = await _fetchJson(`${CNPJWS_PUBLICA_URL}/${encodeURIComponent(cnpjLimpo)}`, {
+        intervaloMs: CNPJWS_INTERVALO_MS,
+        tentativas: 3,
+        label: 'cnpjws'
+    });
+    if (r.ok && r.data && (r.data.razao_social || r.data.estabelecimento)) {
+        return { ...r, fonte: 'cnpjws', schema: 'cnpjws' };
+    }
+    console.warn(`⚠️ publica.cnpj.ws HTTP ${r.status}`);
+
+    // Se BrasilAPI disse 404 e o fallback também não achou, mantém 404
+    return {
+        ok: false,
+        status: statusBrasil === 404 ? 404 : (r.status || statusBrasil || 0),
+        data: r.data,
+        fonte: 'nenhuma',
+        schema: null
+    };
+}
+
+/** Normaliza resposta no schema BrasilAPI / Minha Receita. */
+function normalizarSchemaBrasilApi(api) {
+    if (!api || typeof api !== 'object') return null;
+    if (!api.cnpj && !api.razao_social) return null;
+
     const porteRaw = String(api.porte || api.descricao_porte || '').toUpperCase().trim();
     let porte = null;
     if (porteRaw === 'ME' || porteRaw.includes('MICRO')) {
         porte = { id: 1, acronym: 'ME', text: 'Microempresa' };
     } else if (porteRaw === 'EPP' || porteRaw.includes('PEQUENO')) {
         porte = { id: 3, acronym: 'EPP', text: 'Empresa de Pequeno Porte' };
-    } else if (porteRaw === 'DEMAIS' || porteRaw.includes('DEMAIS') || porteRaw.includes('GRANDE') || porteRaw) {
-        // Qualquer outro valor conhecido ou não-vazio vira DEMAIS
+    } else if (porteRaw) {
         porte = { id: 5, acronym: 'DEMAIS', text: api.porte || 'Demais' };
     }
 
-    // ── Regime tributário (Simples / MEI) ──────────────────
-    // opcao_pelo_mei / opcao_pelo_simples podem ser true, false ou null
     const meiOptante = api.opcao_pelo_mei === true;
     const simplesOptante = api.opcao_pelo_simples === true;
-    // Consideramos "tem informação de regime" quando o campo veio boolean (não null/undefined)
-    const temInfoMei = typeof api.opcao_pelo_mei === 'boolean';
-    const temInfoSimples = typeof api.opcao_pelo_simples === 'boolean';
-    const temRegime = temInfoMei || temInfoSimples;
+    const temRegime = typeof api.opcao_pelo_mei === 'boolean' || typeof api.opcao_pelo_simples === 'boolean';
 
-    // ── CNAE ───────────────────────────────────────────────
     const cnaeId = (c) => {
-        const n = Number(c);
+        const n = Number(String(c).replace(/\D/g, ''));
         return Number.isFinite(n) ? n : c;
     };
 
     const mainActivity = api.cnae_fiscal
-        ? {
-            id: cnaeId(api.cnae_fiscal),
-            text: api.cnae_fiscal_descricao || ''
-        }
+        ? { id: cnaeId(api.cnae_fiscal), text: api.cnae_fiscal_descricao || '' }
         : null;
 
     const sideActivities = (api.cnaes_secundarios || [])
         .filter(a => a && (a.codigo || a.code))
-        .map(a => ({
-            id: cnaeId(a.codigo || a.code),
-            text: a.descricao || a.text || ''
-        }));
+        .map(a => ({ id: cnaeId(a.codigo || a.code), text: a.descricao || a.text || '' }));
 
-    // ── Situação cadastral ─────────────────────────────────
-    // Preferir a descrição textual ("ATIVA", "BAIXADA"...) e capitalizar só a 1ª letra
     let situacaoText = api.descricao_situacao_cadastral || '';
     if (situacaoText) {
         situacaoText = situacaoText.charAt(0).toUpperCase() + situacaoText.slice(1).toLowerCase();
-        // Mantém os nomes que o CSS do app já trata: Ativa, Suspensa, Inapta, Baixada, Nula
-        if (situacaoText === 'Ativa') situacaoText = 'Ativa';
-        else if (situacaoText === 'Baixada') situacaoText = 'Baixada';
-        else if (situacaoText === 'Inapta') situacaoText = 'Inapta';
-        else if (situacaoText === 'Suspensa') situacaoText = 'Suspensa';
-        else if (situacaoText === 'Nula') situacaoText = 'Nula';
     }
 
-    // ── Endereço ───────────────────────────────────────────
     const temEndereco = api.logradouro || api.municipio || api.cep;
     const address = temEndereco ? {
         street: [api.descricao_tipo_de_logradouro, api.logradouro].filter(Boolean).join(' ').trim() || api.logradouro || '',
@@ -139,42 +189,108 @@ function normalizarRespostaBrasilApi(api) {
         zip: api.cep || ''
     } : null;
 
-    const saida = {
-        taxId: api.cnpj,
+    return JSON.parse(JSON.stringify({
+        taxId: api.cnpj || null,
         alias: api.nome_fantasia || null,
-        updated: null,
         founded: api.data_inicio_atividade || null,
         status: { text: situacaoText },
         company: {
-            id: null,
             name: api.razao_social || null,
             equity: api.capital_social ?? null,
             size: porte,
-            simples: temRegime ? {
-                optant: simplesOptante,
-                since: api.data_opcao_pelo_simples || null
-            } : undefined,
-            simei: temRegime ? {
-                optant: meiOptante,
-                since: api.data_opcao_pelo_mei || null
-            } : undefined
+            simples: temRegime ? { optant: simplesOptante, since: api.data_opcao_pelo_simples || null } : undefined,
+            simei: temRegime ? { optant: meiOptante, since: api.data_opcao_pelo_mei || null } : undefined
         },
         mainActivity,
         sideActivities,
         address,
-        // sem porte E sem qualquer info de regime → dados críticos faltando
         _dadosCriticosFaltando: !porte && !temRegime,
         _fonte: 'brasilapi'
-    };
-
-    // Firebase RTDB rejeita valores undefined: remove-os antes de devolver
-    return JSON.parse(JSON.stringify(saida));
+    }));
 }
 
+/** Normaliza resposta do publica.cnpj.ws */
+function normalizarSchemaCnpjWs(api) {
+    if (!api || typeof api !== 'object') return null;
+    const est = api.estabelecimento || {};
+    if (!api.razao_social && !est.cnpj) return null;
 
+    const porteRaw = String(api.porte?.descricao || api.porte?.id || '').toUpperCase().trim();
+    let porte = null;
+    if (porteRaw.includes('MICRO') || porteRaw === '01' || porteRaw === 'ME') {
+        porte = { id: 1, acronym: 'ME', text: 'Microempresa' };
+    } else if (porteRaw.includes('PEQUENO') || porteRaw === '03' || porteRaw === 'EPP') {
+        porte = { id: 3, acronym: 'EPP', text: 'Empresa de Pequeno Porte' };
+    } else if (porteRaw) {
+        porte = { id: 5, acronym: 'DEMAIS', text: api.porte?.descricao || 'Demais' };
+    }
 
-// Helpers de classificação a partir do formato normalizado (BrasilAPI / legado).
-// Só declara se ainda não existirem no escopo (podem vir de outro módulo).
+    // "Sim" / "Não" (string)
+    const sim = (v) => String(v || '').trim().toLowerCase() === 'sim';
+    const temSimplesInfo = api.simples && (api.simples.simples != null || api.simples.mei != null);
+    const simplesOptante = sim(api.simples?.simples);
+    const meiOptante = sim(api.simples?.mei);
+
+    const cnaeId = (c) => {
+        const n = Number(String(c).replace(/\D/g, ''));
+        return Number.isFinite(n) ? n : c;
+    };
+
+    const atvPrin = est.atividade_principal || null;
+    const mainActivity = atvPrin
+        ? { id: cnaeId(atvPrin.id || atvPrin.subclasse || atvPrin.codigo), text: atvPrin.descricao || '' }
+        : null;
+
+    const sideActivities = (est.atividades_secundarias || [])
+        .filter(a => a && (a.id || a.subclasse || a.codigo))
+        .map(a => ({
+            id: cnaeId(a.id || a.subclasse || a.codigo),
+            text: a.descricao || ''
+        }));
+
+    let situacaoText = est.situacao_cadastral || '';
+    if (situacaoText) {
+        situacaoText = situacaoText.charAt(0).toUpperCase() + situacaoText.slice(1).toLowerCase();
+    }
+
+    const address = (est.logradouro || est.municipio || est.cep) ? {
+        street: [est.tipo_logradouro, est.logradouro].filter(Boolean).join(' ').trim() || est.logradouro || '',
+        number: est.numero || '',
+        details: est.complemento || '',
+        district: est.bairro || '',
+        city: est.cidade?.nome || est.municipio || '',
+        state: est.estado?.sigla || est.uf || '',
+        zip: est.cep || ''
+    } : null;
+
+    return JSON.parse(JSON.stringify({
+        taxId: est.cnpj || null,
+        alias: est.nome_fantasia || null,
+        founded: est.data_inicio_atividade || null,
+        status: { text: situacaoText },
+        company: {
+            name: api.razao_social || null,
+            equity: api.capital_social != null ? Number(api.capital_social) : null,
+            size: porte,
+            simples: temSimplesInfo ? { optant: simplesOptante, since: api.simples?.data_opcao_simples || null } : undefined,
+            simei: temSimplesInfo ? { optant: meiOptante, since: api.simples?.data_opcao_mei || null } : undefined
+        },
+        mainActivity,
+        sideActivities,
+        address,
+        _dadosCriticosFaltando: !porte && !temSimplesInfo,
+        _fonte: 'cnpjws'
+    }));
+}
+
+/** Escolhe o normalizador conforme a fonte. */
+function normalizarRespostaCnpj(r) {
+    if (!r || !r.data) return null;
+    if (r.schema === 'cnpjws') return normalizarSchemaCnpjWs(r.data);
+    return normalizarSchemaBrasilApi(r.data);
+}
+
+// Helpers de classificação
 if (typeof isMEI !== 'function') {
     // eslint-disable-next-line no-var
     var isMEI = (data) => data?.company?.simei?.optant === true;
@@ -184,9 +300,11 @@ if (typeof isSimples !== 'function') {
     var isSimples = (data) => data?.company?.simples?.optant === true;
 }
 
-// Aliases de compatibilidade (caso algum trecho ainda chame o nome antigo)
-const consultarCnpjaV2 = consultarBrasilApiCnpj;
-const normalizarRespostaCnpjaV2 = normalizarRespostaBrasilApi;
+// Aliases de compatibilidade com o restante do arquivo
+const consultarCnpjaV2 = consultarCnpjApi;
+const consultarBrasilApiCnpj = consultarCnpjApi;
+const normalizarRespostaBrasilApi = (data) => normalizarSchemaBrasilApi(data);
+const normalizarRespostaCnpjaV2 = (data) => normalizarSchemaBrasilApi(data);
 
 function Taxas({ valorUfica, setValorUfica }) {
     const [list, setList] = useState([]);
@@ -695,11 +813,9 @@ function Taxas({ valorUfica, setValorUfica }) {
 
             try {
                 console.log('📡 Consultando BrasilAPI...');
-                const r1 = await consultarCnpjaV2(cnpj);
+                const r1 = await consultarCnpjApi(cnpj);
                 if (r1.ok) {
-                    const norm1 = normalizarRespostaBrasilApi(r1.data);
-                    // Aceita se normalizou com dados mínimos (CNPJ + algum dado cadastral).
-                    // opcao_pelo_mei/simples frequentemente vêm null na BrasilAPI — não bloqueiam.
+                    const norm1 = normalizarRespostaCnpj(r1);
                     const temMinimo = norm1 && (
                         norm1.company?.name ||
                         norm1.company?.size ||
@@ -708,13 +824,13 @@ function Taxas({ valorUfica, setValorUfica }) {
                     );
                     if (temMinimo) {
                         data = norm1;
-                        fonteAPI = 'brasilapi';
-                        console.log('✅ Dados recebidos da BrasilAPI');
+                        fonteAPI = r1.fonte || 'api';
+                        console.log(`✅ Dados recebidos de ${fonteAPI}`, { cnpj, porte: norm1.company?.size?.acronym, situacao: norm1.status?.text, trib: norm1.company?.simples });
                     } else {
-                        console.warn('⚠️ BrasilAPI respondeu mas sem dados cadastrais úteis.');
+                        console.warn('⚠️ API respondeu mas sem dados cadastrais úteis.', r1.fonte, r1.data);
                     }
                 } else if (r1.status === 404) {
-                    console.warn(`⚠️ CNPJ ${cnpj} não encontrado na BrasilAPI (404).`);
+                    console.warn(`⚠️ CNPJ ${cnpj} não encontrado em nenhuma fonte (HTTP 404). Pode ser empresa muito recente ou CNPJ inválido.`);
                     setProcessoAviso('⚠️ CNPJ não encontrado - Pulando...');
                     setTimeout(() => setProcessoAviso(''), 3000);
 
@@ -871,7 +987,7 @@ function Taxas({ valorUfica, setValorUfica }) {
         setProcessoTotal(1);
         setProcessoAtual(0);
         setProcessoItemAtual(razaoSocial || cnpj);
-        setProcessoTempoEstimado('~12 segundos');
+        setProcessoTempoEstimado('~5 segundos');
         setProcessoAviso(''); // Limpar avisos anteriores
         try {
             setProcessoAtual(1);
@@ -902,7 +1018,7 @@ function Taxas({ valorUfica, setValorUfica }) {
             return;
         }
 
-        if (!confirm(`🔍 Consultar ${naoConsultados.length} CNPJs?\n\n⏱️ Tempo estimado: ~${Math.ceil(naoConsultados.length * 12 / 60)} minutos\n\n⚠️ Delay de 12 segundos entre consultas.${ignoradosManualmente > 0 ? `\n\n☑️ ${ignoradosManualmente} classificado(s) manualmente serão ignorados.` : ''}`)) {
+        if (!confirm(`🔍 Consultar ${naoConsultados.length} CNPJs?\n\n⏱️ Tempo estimado: ~${Math.ceil(naoConsultados.length * 5 / 60)} minutos\n\n⚠️ Delay de ~4–5 segundos entre consultas (BrasilAPI).${ignoradosManualmente > 0 ? `\n\n☑️ ${ignoradosManualmente} classificado(s) manualmente serão ignorados.` : ''}`)) {
             return;
         }
 
@@ -913,7 +1029,7 @@ function Taxas({ valorUfica, setValorUfica }) {
         setProcessoAtual(0);
         setProcessoAviso(''); // Limpar avisos anteriores
 
-        const tempoEstimadoMin = Math.ceil(naoConsultados.length * 12 / 60);
+        const tempoEstimadoMin = Math.ceil(naoConsultados.length * 5 / 60);
         setProcessoTempoEstimado(`~${tempoEstimadoMin} minutos`);
         setConsultandoQueue(naoConsultados.map(l => l.id));
 
@@ -1741,7 +1857,7 @@ function Taxas({ valorUfica, setValorUfica }) {
             return;
         }
 
-        if (!confirm(`⚠️ ATENÇÃO!\n\nReprocessar ${listaParaReprocessar.length} contribuintes?\n\nIsso levará MUITO TEMPO devido ao delay de 12 segundos entre cada consulta.\n\nTempo estimado: ~${Math.ceil(listaParaReprocessar.length * 12 / 60)} minutos\n\nDeseja continuar?`)) {
+        if (!confirm(`⚠️ ATENÇÃO!\n\nReprocessar ${listaParaReprocessar.length} contribuintes?\n\nIsso levará tempo devido ao delay de ~4–5 segundos entre cada consulta (BrasilAPI).\n\nTempo estimado: ~${Math.ceil(listaParaReprocessar.length * 5 / 60)} minutos\n\nDeseja continuar?`)) {
             return;
         }
 
@@ -1754,7 +1870,7 @@ function Taxas({ valorUfica, setValorUfica }) {
         setProcessoAtual(0);
         setProcessoAviso(''); // Limpar avisos anteriores
 
-        const tempoEstimadoMin = Math.ceil(listaParaReprocessar.length * 12 / 60);
+        const tempoEstimadoMin = Math.ceil(listaParaReprocessar.length * 5 / 60);
         setProcessoTempoEstimado(`~${tempoEstimadoMin} minutos`);
 
         try {
@@ -1779,9 +1895,9 @@ function Taxas({ valorUfica, setValorUfica }) {
                     let data = null;
 
                     try {
-                        const r1 = await consultarCnpjaV2(cnpj);
+                        const r1 = await consultarCnpjApi(cnpj);
                         if (r1.ok) {
-                            const norm = normalizarRespostaBrasilApi(r1.data);
+                            const norm = normalizarRespostaCnpj(r1);
                             const temMinimo = norm && (
                                 norm.company?.name ||
                                 norm.company?.size ||
@@ -1790,7 +1906,7 @@ function Taxas({ valorUfica, setValorUfica }) {
                             );
                             if (temMinimo) {
                                 data = norm;
-                                console.log('✅ Dados da BrasilAPI');
+                                console.log(`✅ Dados de ${r1.fonte || 'api'}`);
                             }
                         } else if (r1.status === 404) {
                             console.warn(`⚠️ CNPJ ${cnpj} não encontrado (404).`);
